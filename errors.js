@@ -1,147 +1,181 @@
-/**
- * Ordered classification rules for yt-dlp stderr lines.
- * More specific patterns (like HTTP 429 or auth challenges) sit above
- * broad fallbacks (like generic network errors).
- */
-const ERROR_RULES = [
-  // --- Retryable: Rate limits & transient HTTP failures ---
+// error-classifier.js
+
+export const ERROR_CATEGORY = {
+  TRANSIENT: 'TRANSIENT',
+  AUTH_THROTTLE: 'AUTH_THROTTLE',
+  FORMAT_EXTRACTOR: 'FORMAT_EXTRACTOR',
+  PERMANENT: 'PERMANENT',
+  LOCAL_IO: 'LOCAL_IO',
+  UNKNOWN: 'UNKNOWN',
+};
+
+const STDERR_RULES = [
+  // Local I/O & dependencies (pause the whole queue)
   {
-    code: 'RATE_LIMITED',
-    category: 'retryable',
-    retryable: true,
-    suggestedDelayMs: 30_000,
+    category: ERROR_CATEGORY.LOCAL_IO,
+    code: 'MISSING_FFMPEG',
+    retryable: false,
+    action: 'PAUSE_QUEUE',
     pattern:
-      /\bHTTP Error 429\b|too many requests|rate[- ]limit/i,
+      /ffprobe and ffmpeg not found|ffmpeg not found/i,
   },
   {
-    code: 'SERVER_ERROR',
-    category: 'retryable',
-    retryable: true,
-    suggestedDelayMs: 5_000,
-    pattern:
-      /\bHTTP Error (?:500|502|503|504)\b|service unavailable|bad gateway|gateway time-?out/i,
+    category: ERROR_CATEGORY.LOCAL_IO,
+    code: 'DISK_FULL',
+    retryable: false,
+    action: 'PAUSE_QUEUE',
+    pattern: /No space left on device|ENOSPC/i,
   },
   {
-    code: 'TIMEOUT',
-    category: 'retryable',
-    retryable: true,
-    suggestedDelayMs: 4_000,
-    pattern:
-      /timed out|read timeout|connect timeout|operation timed out/i,
+    category: ERROR_CATEGORY.LOCAL_IO,
+    code: 'PERMISSION_DENIED',
+    retryable: false,
+    action: 'PAUSE_QUEUE',
+    pattern: /Permission denied|EACCES/i,
   },
   {
-    code: 'NETWORK_TRANSIENT',
-    category: 'retryable',
-    retryable: true,
-    suggestedDelayMs: 3_000,
+    category: ERROR_CATEGORY.LOCAL_IO,
+    code: 'NAME_TOO_LONG',
+    retryable: false,
+    action: 'FAIL_TRACK',
     pattern:
-      /connection reset|connection refused|network is unreachable|temporary failure in name resolution|unable to download webpage|incomplete read|fragment \d+ not found/i,
+      /File name too long|Errno 36|ENAMETOOLONG/i,
   },
 
-  // --- Auth / session intervention (not fixed by blind retry) ---
+  // Bot checks, 403 & auth
   {
+    category: ERROR_CATEGORY.AUTH_THROTTLE,
     code: 'BOT_CHECK',
-    category: 'auth',
     retryable: false,
-    suggestedDelayMs: null,
-    pattern:
-      /sign in to confirm you['’]re not a bot|confirm your age|age[- ]restricted/i,
+    action: 'PAUSE_QUEUE',
+    pattern: /Sign in to confirm you're not a bot/i,
   },
   {
-    code: 'MEMBERS_ONLY',
-    category: 'auth',
+    category: ERROR_CATEGORY.AUTH_THROTTLE,
+    code: 'HTTP_403',
+    retryable: true,
+    action: 'REEXTRACT_OR_PAUSE',
+    pattern: /HTTP Error 403|403 Forbidden/i,
+  },
+  {
+    category: ERROR_CATEGORY.AUTH_THROTTLE,
+    code: 'AGE_OR_AUTH_REQUIRED',
     retryable: false,
-    suggestedDelayMs: null,
+    action: 'FAIL_TRACK',
     pattern:
-      /members[- ]only|join this channel|requires payment|purchase required/i,
+      /Sign in to confirm your age|cookies are no longer valid|requires authentication/i,
   },
 
-  // --- Permanent: Unavailable, removed, private, or geo-restricted ---
+  // Transient network & server
   {
-    code: 'PRIVATE_VIDEO',
-    category: 'permanent',
-    retryable: false,
-    suggestedDelayMs: null,
-    pattern: /private video|this video is private/i,
+    category: ERROR_CATEGORY.TRANSIENT,
+    code: 'HTTP_429',
+    retryable: true,
+    action: 'RETRY_BACKOFF',
+    pattern: /HTTP Error 429|Too Many Requests/i,
   },
   {
-    code: 'DELETED_OR_UNAVAILABLE',
-    category: 'permanent',
-    retryable: false,
-    suggestedDelayMs: null,
+    category: ERROR_CATEGORY.TRANSIENT,
+    code: 'HTTP_5XX',
+    retryable: true,
+    action: 'RETRY_BACKOFF',
+    pattern: /HTTP Error 5\d{2}/i,
+  },
+  {
+    category: ERROR_CATEGORY.TRANSIENT,
+    code: 'NETWORK_ERROR',
+    retryable: true,
+    action: 'RETRY_BACKOFF',
     pattern:
-      /video unavailable|has been removed|account associated with this video has been terminated|copyright claim|no longer available|\bHTTP Error (?:404|410)\b/i,
+      /Read timed out|ECONNRESET|ETIMEDOUT|EAI_AGAIN|Connection reset|UNEXPECTED_EOF/i,
   },
+
+  // Format & extractor issues
   {
-    code: 'GEO_BLOCKED',
-    category: 'permanent',
-    retryable: false,
-    suggestedDelayMs: null,
+    category: ERROR_CATEGORY.FORMAT_EXTRACTOR,
+    code: 'FORMAT_UNAVAILABLE',
+    retryable: true,
+    action: 'FALLBACK_FORMAT',
     pattern:
-      /not available in your country|uploader has not made this video available in your country|geo[- ]?restrict/i,
+      /Requested format is not available|formats have been skipped/i,
   },
   {
-    code: 'UNSUPPORTED_URL',
-    category: 'permanent',
+    category: ERROR_CATEGORY.FORMAT_EXTRACTOR,
+    code: 'EXTRACTOR_FAILED',
     retryable: false,
-    suggestedDelayMs: null,
-    pattern: /unsupported url|no suitable extractor/i,
+    action: 'PROMPT_UPDATE',
+    pattern:
+      /nsig extraction failed|n challenge solving failed|Signature solving failed|No supported JavaScript runtime|Unable to extract/i,
   },
+
+  // Permanent content errors
   {
-    code: 'DRM_PROTECTED',
-    category: 'permanent',
+    category: ERROR_CATEGORY.PERMANENT,
+    code: 'UNAVAILABLE',
     retryable: false,
-    suggestedDelayMs: null,
-    pattern: /\bdrm\b|protected by drm/i,
+    action: 'FAIL_PERMANENT',
+    pattern:
+      /HTTP Error 404|HTTP Error 410|Video unavailable|This video is not available|removed by the uploader|terminated|Unsupported URL/i,
   },
 ];
 
-const EXTRACTOR_LINE_RE =
-  /^(?:ERROR:\s*)?\[([^\]]+)\]\s+([a-zA-Z0-9_-]{6,}):\s*(.+)$/;
-
 /**
- * Parses and classifies a single yt-dlp stderr error line.
- * @param {string} rawLine
- * @param {string | null} [fallbackVideoId=null]
+ * Classifies a failed yt-dlp run into a structured error object.
+ * @param {object} params
+ * @param {number|null} params.exitCode
+ * @param {string} [params.stderr]
+ * @param {NodeJS.ErrnoException} [params.spawnError]
  */
-export function classifyYtDlpError(
-  rawLine,
-  fallbackVideoId = null,
-) {
-  const cleaned = String(rawLine ?? '')
-    .trim()
-    .replace(/^ERROR:\s*/i, '');
-  const match = cleaned.match(EXTRACTOR_LINE_RE);
-
-  const extractor = match ? match[1] : null;
-  const videoId = match ? match[2] : fallbackVideoId;
-  const reason = match ? match[3].trim() : cleaned;
-
-  const rule = ERROR_RULES.find((entry) =>
-    entry.pattern.test(reason),
-  );
-
-  if (!rule) {
+export function classifyYtdlpError({
+  exitCode,
+  stderr = '',
+  spawnError = null,
+}) {
+  // 1. Process failed to spawn (e.g. yt-dlp binary missing)
+  if (spawnError) {
     return {
-      code: 'UNKNOWN_ERROR',
-      category: 'unknown',
+      category: ERROR_CATEGORY.LOCAL_IO,
+      code: spawnError.code || 'SPAWN_ERROR',
       retryable: false,
-      suggestedDelayMs: null,
-      extractor,
-      videoId,
-      reason,
-      raw: String(rawLine ?? '').trim(),
+      action: 'PAUSE_QUEUE',
+      exitCode: null,
+      raw: spawnError.message,
     };
   }
 
+  // 2. User/CLI option errors (exit code 2)
+  if (exitCode === 2) {
+    return {
+      category: ERROR_CATEGORY.LOCAL_IO,
+      code: 'BAD_CLI_OPTIONS',
+      retryable: false,
+      action: 'FAIL_TRACK',
+      exitCode,
+      raw: stderr.trim(),
+    };
+  }
+
+  // 3. Match stderr against known patterns
+  for (const rule of STDERR_RULES) {
+    if (rule.pattern.test(stderr)) {
+      return {
+        category: rule.category,
+        code: rule.code,
+        retryable: rule.retryable,
+        action: rule.action,
+        exitCode,
+        raw: stderr.trim(),
+      };
+    }
+  }
+
+  // 4. Fallback for anything unclassified
   return {
-    code: rule.code,
-    category: rule.category,
-    retryable: rule.retryable,
-    suggestedDelayMs: rule.suggestedDelayMs,
-    extractor,
-    videoId,
-    reason,
-    raw: String(rawLine ?? '').trim(),
+    category: ERROR_CATEGORY.UNKNOWN,
+    code: 'UNKNOWN_ERROR',
+    retryable: exitCode !== 101,
+    action: 'FAIL_TRACK',
+    exitCode,
+    raw: stderr.trim(),
   };
 }

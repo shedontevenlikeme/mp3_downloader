@@ -1,56 +1,90 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { classifyYtdlpError } from './error.js';
 
-async function ytdlp({ flags = [] } = {}) {
+export async function ytdlp({
+  flags = [],
+  signal,
+  onStdout,
+} = {}) {
+  // Ensure ANSI codes never break stderr regex classification
+  const args = flags.includes('--no-color')
+    ? flags
+    : ['--no-color', ...flags];
   const config = {
     stdio: ['ignore', 'pipe', 'pipe'],
-    signal: ABORT.signal,
+    signal,
   };
+
   const output = [];
   const errors = [];
 
   return new Promise((resolve, reject) => {
-    const proccess = spawn('yt-dlp', flags, config);
+    const child = spawn('yt-dlp', args, config);
 
-    const read = {
-      stdout: (line) => output.push(line),
-      stderr: (line) => errors.push(line),
-    };
-    const cleanup = () => {
-      read.stderr.close();
-      read.stdout.close();
-    };
-    const events = {
-      error: (err) => {
-        cleanup();
-        reject(err);
-      },
-      close: (code, signal) => {
-        cleanup();
-        if (code === 0) {
-          resolve({ output, errors });
-        } else {
-          reject(
-            new Error(
-              errors.join('\n') ||
-                `yt-dlp exited with code ${code ?? 'null'} (signal: ${signal ?? 'none'})`,
-            ),
-          );
-        }
-      },
-    };
-
-    Object.keys(read).forEach((input) => {
-      const fn = read[input];
-      read[input] = createInterface({
-        input: proccess[input],
+    const rl = {
+      stdout: createInterface({
+        input: child.stdout,
         crlfDelay: Infinity,
+      }),
+      stderr: createInterface({
+        input: child.stderr,
+        crlfDelay: Infinity,
+      }),
+    };
+
+    const cleanup = () => {
+      rl.stdout?.close();
+      rl.stderr?.close();
+    };
+
+    rl.stdout.on('line', (line) => {
+      if (onStdout) {
+        onStdout(line);
+      }
+      output.push(line);
+    });
+    rl.stderr.on('line', (line) => errors.push(line));
+
+    child.on('error', (err) => {
+      cleanup();
+
+      // Let caller handle intentional cancellations cleanly
+      if (err.name === 'AbortError') {
+        return reject(err);
+      }
+
+      const classified = classifyYtdlpError({
+        exitCode: null,
+        stderr: errors.join('\n'),
+        spawnError: err,
       });
-      read[input].on('line', fn);
+
+      const error = new Error(
+        classified.raw || err.message,
+      );
+      error.details = classified;
+      reject(error);
     });
 
-    Object.keys(events).forEach((event) => {
-      proccess.on(event, events[event]);
+    child.on('close', (code, closeSignal) => {
+      cleanup();
+
+      if (code === 0) {
+        return resolve({ output, errors });
+      }
+
+      const classified = classifyYtdlpError({
+        exitCode: code,
+        stderr: errors.join('\n'),
+      });
+
+      const error = new Error(
+        classified.raw ||
+          `yt-dlp exited with code ${code ?? 'null'} (signal: ${closeSignal ?? 'none'})`,
+      );
+      error.details = classified;
+      reject(error);
     });
   });
 }
