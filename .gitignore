@@ -1,0 +1,46 @@
+# Dependencies
+node_modules/
+
+# SQLite database & WAL files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Downloaded music / media files
+downloads/
+music/
+*.mp3
+*.m4a
+*.opus
+*.flac
+*.wav
+*.webm
+*.part
+*.ytdl
+
+# Environment variables & secrets
+.env
+.env.local
+.env.*.local
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Build artifacts (native addons / node-gyp)
+build/
+dist/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
