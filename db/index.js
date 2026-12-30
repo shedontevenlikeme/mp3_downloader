@@ -8,7 +8,10 @@ import { deleteQueries } from './delete-queries.js';
 
 export function initDatabase(
   dbPath = './piratemp3.db',
-  schemaPath = path.join(import.meta.dirname, 'schema.sql')
+  schemaPath = path.join(
+    import.meta.dirname,
+    'schema.sql',
+  ),
 ) {
   const db = new Database(dbPath);
 
