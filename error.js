@@ -1,5 +1,3 @@
-// error-classifier.js
-
 export const ERROR_CATEGORY = {
   TRANSIENT: 'TRANSIENT',
   AUTH_THROTTLE: 'AUTH_THROTTLE',
