@@ -16,6 +16,7 @@ import {
 } from 'node:process';
 import { downloadToStaging, SEP } from './download.js';
 import { processStaging } from './postprocess.js';
+import { loadQueue, saveQueue } from './queue.js';
 
 const ERROR_LOG = path.resolve('./errors.jsonl');
 const STAGING_DIR = path.resolve('./.staging');
@@ -23,6 +24,7 @@ const rl = createInterface({ input, output });
 const controller = new AbortController();
 
 const queue = [];
+let currentUrl = null;
 let isWorking = false;
 let shouldExitWhenIdle = false;
 
@@ -31,6 +33,19 @@ function print(msg) {
   cursorTo(output, 0);
   output.write(msg + '\n');
   rl.prompt(true);
+}
+
+function ask(question) {
+  return new Promise((resolve) =>
+    rl.question(question, resolve),
+  );
+}
+
+async function persistQueue() {
+  const snapshot = currentUrl
+    ? [currentUrl, ...queue]
+    : [...queue];
+  await saveQueue(snapshot);
 }
 
 function parseTrackFromDestination(destPath) {
@@ -110,7 +125,9 @@ async function retryErrors({
     return;
   }
 
-  const seen = new Set(queue);
+  const seen = new Set(
+    currentUrl ? [currentUrl, ...queue] : queue,
+  );
   const toRetry = [];
   const kept = [];
 
@@ -147,6 +164,7 @@ async function retryErrors({
   );
 
   queue.push(...toRetry);
+  await persistQueue();
   print(
     `[Retry] Re-queued ${toRetry.length} URL(s) (${kept.length} skipped and kept in errors.jsonl).`,
   );
@@ -161,7 +179,7 @@ function createProgressHandler(context) {
     if (plMatch) {
       context.playlist = plMatch[1].trim();
       print(
-        `\n  Downloading playlist: ${context.playlist}`,
+        `\n Downloading playlist: ${context.playlist}`,
       );
       return;
     }
@@ -186,12 +204,12 @@ function createProgressHandler(context) {
     if (
       line.startsWith('[download] Downloading item')
     ) {
-      print(`  ${line.replace('[download] ', '')}`);
+      print(` ${line.replace('[download] ', '')}`);
       return;
     }
 
     if (line.startsWith('[ExtractAudio]')) {
-      print('  Converting to mp3...');
+      print(' Converting to mp3...');
       return;
     }
   };
@@ -206,6 +224,8 @@ async function processQueue() {
     !controller.signal.aborted
   ) {
     const url = queue.shift();
+    currentUrl = url;
+
     const context = {
       playlist: null,
       tracksById: new Map(),
@@ -227,15 +247,20 @@ async function processQueue() {
         signal: controller.signal,
       });
 
+      currentUrl = null;
+      await persistQueue();
+
       print(
         `[Queue] Done! Processed ${tracks.length} track(s).`,
       );
       for (const t of tracks) {
-        print(`  [${t.index}] ${t.path}`);
+        print(` [${t.index}] ${t.path}`);
       }
     } catch (err) {
       if (err.name === 'AbortError') break;
       await logError(url, err, context);
+      currentUrl = null;
+      await persistQueue();
       const label =
         context.playlist ||
         context.lastTrack?.track ||
@@ -262,14 +287,16 @@ async function processQueue() {
   }
 }
 
-process.on('SIGINT', () => {
+process.on('SIGINT', async () => {
   clearLine(output, 0);
   cursorTo(output, 0);
   output.write(
-    '\nCancelling current download and exiting...\n',
+    '\nCancelling current download and saving queue...\n',
   );
   controller.abort();
+  await persistQueue();
   rl.close();
+  process.exit(130);
 });
 
 // Clear any leftovers from a previous crash or hard Ctrl+C
@@ -281,10 +308,26 @@ await rm(STAGING_DIR, {
 console.log(
   'Paste YouTube URLs anytime (one per line). Commands: "retry", "retry all", "q" to quit.\n',
 );
+
+// Check for saved queue from a previous aborted session
+const savedQueue = await loadQueue();
+if (savedQueue.length > 0) {
+  const answer = await ask(
+    `Found ${savedQueue.length} unfinished URL(s) in queue. Resume? (Y/n): `,
+  );
+  if (answer.trim().toLowerCase() === 'n') {
+    await saveQueue([]);
+    console.log('[Queue] Saved queue cleared.\n');
+  } else {
+    queue.push(...savedQueue);
+    processQueue();
+  }
+}
+
 rl.setPrompt('> ');
 rl.prompt();
 
-rl.on('line', (raw) => {
+rl.on('line', async (raw) => {
   const line = raw.trim();
 
   if (
@@ -311,6 +354,7 @@ rl.on('line', (raw) => {
 
   if (line) {
     queue.push(line);
+    await persistQueue();
     if (isWorking) {
       print(
         `[Queue] Added to queue (#${queue.length} waiting).`,
