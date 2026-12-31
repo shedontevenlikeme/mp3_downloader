@@ -48,7 +48,7 @@ const STDERR_RULES = [
     code: 'BOT_CHECK',
     retryable: false,
     action: 'PAUSE_QUEUE',
-    pattern: /Sign in to confirm you're not a bot/i,
+    pattern: /Sign in to confirm you['’]re not a bot/i,
   },
   {
     category: ERROR_CATEGORY.AUTH_THROTTLE,

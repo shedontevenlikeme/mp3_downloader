@@ -1,4 +1,9 @@
-import { appendFile, rm } from 'node:fs/promises';
+import {
+  appendFile,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import {
   clearLine,
@@ -9,7 +14,7 @@ import {
   stdin as input,
   stdout as output,
 } from 'node:process';
-import { downloadToStaging } from './download.js';
+import { downloadToStaging, SEP } from './download.js';
 import { processStaging } from './postprocess.js';
 
 const ERROR_LOG = path.resolve('./errors.jsonl');
@@ -28,10 +33,46 @@ function print(msg) {
   rl.prompt(true);
 }
 
-async function logError(url, err) {
+function parseTrackFromDestination(destPath) {
+  const filename = path.basename(destPath);
+  const ext = path.extname(filename);
+  const base = path.basename(filename, ext);
+  const parts = base.split(SEP);
+  if (parts.length < 5) return null;
+
+  const [, rawArtist, , rawTitle, rawId] = parts;
+  return {
+    id: rawId.trim(),
+    track: `${rawArtist} - ${rawTitle}`,
+  };
+}
+
+async function logError(url, err, context = {}) {
+  const ids = [
+    ...new Set(
+      [
+        ...(err.message || '').matchAll(
+          /ERROR:\s*\[youtube\]\s*([\w-]{11}):/g,
+        ),
+      ].map((m) => m[1]),
+    ),
+  ];
+
+  const failed =
+    ids.length > 0
+      ? ids.map((id) => ({
+          id,
+          track: context.tracksById?.get(id) ?? null,
+        }))
+      : context.lastTrack
+        ? [context.lastTrack]
+        : [];
+
   const entry = {
     timestamp: new Date().toISOString(),
     url,
+    playlist: context.playlist ?? null,
+    failed,
     code: err.details?.code ?? 'UNKNOWN_ERROR',
     category: err.details?.category ?? 'UNKNOWN',
     retryable: err.details?.retryable ?? false,
@@ -45,23 +86,115 @@ async function logError(url, err) {
   );
 }
 
-function handleProgress(line) {
-  if (
-    line.startsWith('[download] Downloading playlist:')
-  ) {
-    print(`\n  ${line.replace('[download] ', '')}`);
+async function retryErrors({
+  includeAll = false,
+} = {}) {
+  let raw;
+  try {
+    raw = await readFile(ERROR_LOG, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      print(
+        '[Retry] No errors.jsonl found — nothing to retry.',
+      );
+      return;
+    }
+    throw err;
+  }
+
+  const lines = raw.trim().split('\n').filter(Boolean);
+  if (lines.length === 0) {
+    print(
+      '[Retry] errors.jsonl is empty — nothing to retry.',
+    );
     return;
   }
 
-  if (line.startsWith('[download] Downloading item')) {
-    print(`  ${line.replace('[download] ', '')}`);
+  const seen = new Set(queue);
+  const toRetry = [];
+  const kept = [];
+
+  for (const line of lines) {
+    try {
+      const entry = JSON.parse(line);
+      const canRetry =
+        includeAll || entry.code !== 'UNAVAILABLE';
+
+      if (canRetry && entry.url) {
+        if (!seen.has(entry.url)) {
+          seen.add(entry.url);
+          toRetry.push(entry.url);
+        }
+      } else {
+        kept.push(line);
+      }
+    } catch {
+      // Skip any malformed line
+    }
+  }
+
+  if (toRetry.length === 0) {
+    print(
+      '[Retry] No retryable URLs found in errors.jsonl.',
+    );
     return;
   }
 
-  if (line.startsWith('[ExtractAudio]')) {
-    print('  Converting to mp3...');
-    return;
-  }
+  await writeFile(
+    ERROR_LOG,
+    kept.length > 0 ? kept.join('\n') + '\n' : '',
+    'utf8',
+  );
+
+  queue.push(...toRetry);
+  print(
+    `[Retry] Re-queued ${toRetry.length} URL(s) (${kept.length} skipped and kept in errors.jsonl).`,
+  );
+  processQueue();
+}
+
+function createProgressHandler(context) {
+  return (line) => {
+    const plMatch = line.match(
+      /^\[download\] Downloading playlist:\s*(.+)$/,
+    );
+    if (plMatch) {
+      context.playlist = plMatch[1].trim();
+      print(
+        `\n  Downloading playlist: ${context.playlist}`,
+      );
+      return;
+    }
+
+    const destMatch = line.match(
+      /^\[download\] Destination:\s*(.+)$/,
+    );
+    if (destMatch) {
+      const parsed = parseTrackFromDestination(
+        destMatch[1].trim(),
+      );
+      if (parsed) {
+        context.tracksById.set(
+          parsed.id,
+          parsed.track,
+        );
+        context.lastTrack = parsed;
+      }
+      return;
+    }
+
+    if (
+      line.startsWith('[download] Downloading item')
+    ) {
+      print(`  ${line.replace('[download] ', '')}`);
+      return;
+    }
+
+    if (line.startsWith('[ExtractAudio]')) {
+      print('  Converting to mp3...');
+      return;
+    }
+  };
 }
 
 async function processQueue() {
@@ -73,6 +206,11 @@ async function processQueue() {
     !controller.signal.aborted
   ) {
     const url = queue.shift();
+    const context = {
+      playlist: null,
+      tracksById: new Map(),
+      lastTrack: null,
+    };
     print(
       `\n[Queue] Starting (${queue.length} remaining): ${url}`,
     );
@@ -81,7 +219,7 @@ async function processQueue() {
       await downloadToStaging(url, {
         stagingDir: STAGING_DIR,
         signal: controller.signal,
-        onProgress: handleProgress,
+        onProgress: createProgressHandler(context),
       });
 
       const tracks = await processStaging({
@@ -97,9 +235,13 @@ async function processQueue() {
       }
     } catch (err) {
       if (err.name === 'AbortError') break;
-      await logError(url, err);
+      await logError(url, err, context);
+      const label =
+        context.playlist ||
+        context.lastTrack?.track ||
+        url;
       print(
-        `[Queue] Failed for ${url} (${err.details?.code ?? 'ERROR'}) — logged to errors.jsonl`,
+        `[Queue] Failed for ${label} (${err.details?.code ?? 'ERROR'}) — logged to errors.jsonl`,
       );
     } finally {
       await rm(STAGING_DIR, {
@@ -137,7 +279,7 @@ await rm(STAGING_DIR, {
 });
 
 console.log(
-  'Paste YouTube URLs anytime (one per line). Type "q" to quit when queue finishes.\n',
+  'Paste YouTube URLs anytime (one per line). Commands: "retry", "retry all", "q" to quit.\n',
 );
 rl.setPrompt('> ');
 rl.prompt();
@@ -158,6 +300,12 @@ rl.on('line', (raw) => {
     print(
       `[Queue] Will exit after ${queue.length + (isWorking ? 1 : 0)} remaining item(s)...`,
     );
+    return;
+  }
+
+  if (line === 'retry' || line === 'retry all') {
+    retryErrors({ includeAll: line === 'retry all' });
+    rl.prompt();
     return;
   }
 

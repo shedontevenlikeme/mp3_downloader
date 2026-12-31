@@ -16,6 +16,7 @@ export async function downloadToStaging(
     stagingDir = './.staging',
     audioFormat = 'mp3',
     embedThumbnail = true,
+    cookiesFromBrowser = 'chrome', // swap to 'firefox' if Chrome's keyring blocks it
     signal,
     onProgress,
   } = {},
@@ -24,6 +25,10 @@ export async function downloadToStaging(
 
   const flags = [
     '--yes-playlist',
+    '-i',
+    ...(cookiesFromBrowser
+      ? ['--cookies-from-browser', cookiesFromBrowser]
+      : []),
     '-x',
     '--audio-format',
     audioFormat,
