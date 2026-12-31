@@ -1,14 +1,10 @@
 # Dependencies
 node_modules/
 
-# SQLite database & WAL files
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite3
-
-# Downloaded music / media files
+# Temporary staging directories
+.archive.txt
+.staging/
+.staging-*/
 downloads/
 music/
 *.mp3
@@ -26,6 +22,7 @@ music/
 .env.*.local
 
 # Logs
+errors.jsonl
 logs/
 *.log
 npm-debug.log*
